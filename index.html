@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PlayCanvas Visibility Timer Demo (Vertex Sampling)</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin:0; padding:0; width:100%; height:100%; min-height:100vh; overflow:hidden; background:#111; font-family: Arial, sans-serif; }
+    /* Pin canvas to viewport edges so there is no gap (right/bottom avoid scrollbar quirks) */
+    #app { position:fixed; left:0; top:0; right:0; bottom:0; width:100%; height:100%; display:block; z-index:0; }
+    .panel{
+      position:fixed; color:#fff; background:rgba(0,0,0,0.58);
+      padding:10px 12px; border-radius:8px; line-height:1.45; pointer-events:none; z-index:10;
+    }
+    #hud{ right:16px; bottom:16px; min-width:260px; text-align:right; font-size:14px; }
+    #controls{ left:16px; bottom:16px; max-width:320px; font-size:13px; }
+    #status{ left:16px; top:16px; font-size:13px; max-width:520px; }
+    #modelPanel{ left:16px; top:75px; pointer-events:auto; }
+    #modelPanel input{ width:280px; padding:6px 8px; margin-right:6px; background:#222; border:1px solid #444; border-radius:4px; color:#fff; font-size:13px; pointer-events:auto; }
+    #modelPanel button{ padding:6px 12px; background:#2a5; border:none; border-radius:4px; color:#fff; font-size:13px; cursor:pointer; pointer-events:auto; }
+    #modelPanel button:hover{ background:#3b6; }
+    .muted{ opacity:0.8; }
+  </style>
+</head>
+<body>
+  <canvas id="app"></canvas>
+
+  <div id="status" class="panel">
+    <div><b>Status</b></div>
+    <div id="statusText" class="muted">Loading model...</div>
+  </div>
+
+  <div id="modelPanel" class="panel">
+    <div><b>Model URL</b></div>
+    <div style="margin-top:6px;">
+      <input type="text" id="modelUrlInput" placeholder="glTF/GLB URL" />
+      <button type="button" id="loadModelBtn">Load model</button>
+    </div>
+  </div>
+
+  <div id="controls" class="panel">
+    <div><b>Controls</b></div>
+    <div>Left drag: rotate</div>
+    <div>Right drag: pan</div>
+    <div>Wheel: zoom</div>
+    <div>WASD: move target, Q/E: up/down</div>
+  </div>
+
+  <div id="hud" class="panel">
+    <div id="timeText">Viewed time: 0.0s</div>
+    <div id="visText">Visibility: 0.0%</div>
+    <div id="countingText" class="muted">Counting: no</div>
+  </div>
+
+  <script src="https://code.playcanvas.com/playcanvas-stable.min.js"></script>
+  <script>
+    // ============================================================
+    // CONFIG
+    // ============================================================
+    const MODEL_URL = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/SheenChair/glTF-Binary/SheenChair.glb";
+    const VISIBILITY_THRESHOLD = 50;   // count only when > 50%
+    const SAMPLE_RATIO = 0.10;         // 1/10 points
+    const MAX_SAMPLES = 2000;          // cap for performance
+    const UPDATE_VIS_EVERY_N_FRAMES = 1;
+
+    // ============================================================
+    // APP
+    // ============================================================
+    const canvas = document.getElementById("app");
+    const app = new pc.Application(canvas, {
+      mouse: new pc.Mouse(canvas),
+      touch: new pc.TouchDevice(canvas)
+    });
+
+    app.start();
+    app.setCanvasFillMode(pc.FILLMODE_FILL_WINDOW);
+    app.setCanvasResolution(pc.RESOLUTION_AUTO);
+    window.addEventListener("resize", () => app.resizeCanvas());
+    // Force initial resize so canvas matches viewport on load (avoids border gap before first resize)
+    app.resizeCanvas();
+
+    if ("gammaCorrection" in app.scene) app.scene.gammaCorrection = pc.GAMMA_SRGB;
+    if ("toneMapping" in app.scene) app.scene.toneMapping = pc.TONEMAP_ACES;
+    app.scene.ambientLight = new pc.Color(0.35, 0.35, 0.35);
+
+    // UI
+    const statusText = document.getElementById("statusText");
+    const timeText = document.getElementById("timeText");
+    const visText = document.getElementById("visText");
+    const countingText = document.getElementById("countingText");
+    const modelUrlInput = document.getElementById("modelUrlInput");
+    const loadModelBtn = document.getElementById("loadModelBtn");
+
+    // Scene
+    const camera = new pc.Entity("camera");
+    camera.addComponent("camera", {
+      clearColor: new pc.Color(0.08, 0.08, 0.10),
+      nearClip: 0.1,
+      farClip: 2000
+    });
+    app.root.addChild(camera);
+
+    const light = new pc.Entity("dirLight");
+    light.addComponent("light", { type: "directional", intensity: 1.2, castShadows: false });
+    light.setEulerAngles(45, 30, 0);
+    app.root.addChild(light);
+
+    // ============================================================
+    // CAMERA CONTROLS
+    // ============================================================
+    let yaw = 0;
+    let pitch = -10;
+    let distance = 4;
+    let targetDistance = 4;  // smoothed zoom target
+    const target = new pc.Vec3(0, 0, 0);
+    const ZOOM_SMOOTH = 12;  // higher = snappier zoom
+    let viewTime = 0;
+    let visibilityPercent = 0;
+    let frameCount = 0;
+
+    let dragging = false;
+    let dragMode = null;
+    let lastX = 0, lastY = 0;
+    const keys = {};
+    const panSpeed = 0.01;
+    const moveSpeed = 3.0;
+    const shiftSpeed = 2.0;
+
+    function updateCameraOrbit() {
+      const ry = yaw * Math.PI / 180;
+      const rp = pitch * Math.PI / 180;
+
+      const x = target.x + distance * Math.cos(rp) * Math.sin(ry);
+      const y = target.y + distance * Math.sin(rp);
+      const z = target.z + distance * Math.cos(rp) * Math.cos(ry);
+
+      camera.setPosition(x, y, z);
+      camera.lookAt(target);
+    }
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    window.addEventListener("keydown", (e) => keys[e.code] = true);
+    window.addEventListener("keyup", (e) => keys[e.code] = false);
+
+    canvas.addEventListener("mousedown", (e) => {
+      dragging = true;
+      dragMode = (e.button === 2) ? "pan" : "rotate";
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    window.addEventListener("mouseup", () => { dragging = false; dragMode = null; });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+
+      if (dragMode === "rotate") {
+        yaw -= dx * 0.25;
+        pitch += dy * 0.25;
+        pitch = Math.max(-85, Math.min(85, pitch));
+      } else {
+        const right = camera.right.clone();
+        const up = camera.up.clone();
+        target.add(right.mulScalar(-dx * panSpeed * distance));
+        target.add(up.mulScalar(dy * panSpeed * distance));
+      }
+    });
+
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      // Proportional zoom: scroll up = zoom in (closer), scroll down = zoom out (farther)
+      const factor = 1 + e.deltaY * 0.002;
+      targetDistance = Math.max(0.001, targetDistance * factor);
+    }, { passive: false });
+
+    // ============================================================
+    // MODEL + VISIBILITY SAMPLING
+    // ============================================================
+    let modelRoot = null;
+    let modelAabb = null;
+    const modelCenter = new pc.Vec3();
+
+    // Each sample is: { node: pc.GraphNode (entity), local: pc.Vec3 }
+    const samples = [];
+
+    // temps
+    const tmpWorld = new pc.Vec3();
+    const tmpScreen = new pc.Vec3();
+    const tmpDir = new pc.Vec3();
+
+    function refreshModelAabb() {
+      if (!modelRoot) return;
+      const renders = modelRoot.findComponents("render");
+      let merged = null;
+
+      for (let i = 0; i < renders.length; i++) {
+        const meshInstances = renders[i].meshInstances || [];
+        for (let j = 0; j < meshInstances.length; j++) {
+          const mi = meshInstances[j];
+          if (!mi || !mi.aabb) continue;
+          if (!merged) merged = mi.aabb.clone();
+          else merged.add(mi.aabb);
+        }
+      }
+
+      modelAabb = merged;
+      if (modelAabb) modelCenter.copy(modelAabb.center);
+    }
+
+    function cameraLooksAtModel() {
+      if (!modelAabb) return false;
+      tmpDir.copy(modelCenter).sub(camera.getPosition());
+      if (tmpDir.lengthSq() < 1e-8) return true;
+      tmpDir.normalize();
+      return camera.forward.dot(tmpDir) > 0.2;
+    }
+
+    function isInFrontOfCamera(worldPoint) {
+      tmpDir.copy(worldPoint).sub(camera.getPosition());
+      return tmpDir.dot(camera.forward) > 0;
+    }
+
+    // Extract vertex positions from a pc.Mesh
+    function getMeshPositions(mesh) {
+      // Newer versions sometimes have mesh.getPositions()
+      if (mesh && typeof mesh.getPositions === "function") {
+        const arr = [];
+        mesh.getPositions(arr);
+        return arr; // flat [x,y,z,...]
+      }
+
+      // Fallback: read from vertex buffer
+      const vb = mesh && mesh.vertexBuffer;
+      if (!vb) return null;
+
+      const fmt = vb.getFormat ? vb.getFormat() : vb.format;
+      if (!fmt || !fmt.elements) return null;
+
+      let posElem = null;
+      for (let i = 0; i < fmt.elements.length; i++) {
+        const el = fmt.elements[i];
+        // position semantic varies; check common possibilities
+        if (el.name === pc.SEMANTIC_POSITION || el.name === "POSITION" || el.semantic === pc.SEMANTIC_POSITION) {
+          posElem = el;
+          break;
+        }
+      }
+      if (!posElem) return null;
+
+      const numVerts = vb.getNumVertices ? vb.getNumVertices() : vb.numVertices;
+      const stride = fmt.size || vb.getFormat().size;
+      const data = new Uint8Array(vb.lock());
+      const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+
+      const positions = new Float32Array(numVerts * 3);
+      for (let v = 0; v < numVerts; v++) {
+        const base = v * stride + posElem.offset;
+        // position is Float32x3
+        positions[v * 3 + 0] = dv.getFloat32(base + 0, true);
+        positions[v * 3 + 1] = dv.getFloat32(base + 4, true);
+        positions[v * 3 + 2] = dv.getFloat32(base + 8, true);
+      }
+      vb.unlock();
+
+      return positions;
+    }
+
+    function buildVertexSamples() {
+      samples.length = 0;
+      if (!modelRoot) return;
+
+      const renders = modelRoot.findComponents("render");
+      let totalVertices = 0;
+      const vertexPools = []; // { node, positions(Float32Array), count }
+
+      for (const r of renders) {
+        const meshInstances = r.meshInstances || [];
+        for (const mi of meshInstances) {
+          const mesh = mi.mesh;
+          const node = mi.node; // GraphNode used for transform
+          const pos = getMeshPositions(mesh);
+          if (!pos || pos.length < 3) continue;
+
+          const count = (pos.length / 3) | 0;
+          totalVertices += count;
+          vertexPools.push({ node, positions: pos, count });
+        }
+      }
+
+      if (totalVertices === 0) return;
+
+      // target sample count = 10% of all verts, capped
+      const targetSamples = Math.max(100, Math.min(MAX_SAMPLES, Math.floor(totalVertices * SAMPLE_RATIO)));
+
+      // We sample evenly across pools
+      let remaining = targetSamples;
+
+      for (let i = 0; i < vertexPools.length; i++) {
+        const pool = vertexPools[i];
+        const share = (i === vertexPools.length - 1)
+          ? remaining
+          : Math.max(1, Math.floor(targetSamples * (pool.count / totalVertices)));
+
+        remaining -= share;
+
+        // step to pick evenly spaced vertices
+        const step = Math.max(1, Math.floor(pool.count / share));
+
+        let picked = 0;
+        for (let v = 0; v < pool.count && picked < share; v += step) {
+          const idx = v * 3;
+          samples.push({
+            node: pool.node,
+            local: new pc.Vec3(pool.positions[idx], pool.positions[idx + 1], pool.positions[idx + 2])
+          });
+          picked++;
+        }
+      }
+
+    }
+
+    function computeVisibilityPercentFromSamples() {
+      if (!samples.length) return { percent: 0, visible: 0, total: 0 };
+
+      const sw = app.graphicsDevice.width;
+      const sh = app.graphicsDevice.height;
+
+      let visible = 0;
+      const total = samples.length;
+
+      for (let i = 0; i < total; i++) {
+        const s = samples[i];
+
+        // local -> world using the mesh instance's node world transform
+        // node.getWorldTransform() exists for GraphNode
+        const wt = s.node.getWorldTransform();
+        tmpWorld.copy(wt.transformPoint(s.local));
+
+        if (!isInFrontOfCamera(tmpWorld)) continue;
+
+        camera.camera.worldToScreen(tmpWorld, tmpScreen);
+
+        if (
+          tmpScreen.x >= 0 && tmpScreen.x <= sw &&
+          tmpScreen.y >= 0 && tmpScreen.y <= sh
+        ) {
+          visible++;
+        }
+      }
+
+      return { percent: (visible / total) * 100, visible, total };
+    }
+
+    // ============================================================
+    // Load GLB
+    // ============================================================
+    function loadModel(url) {
+      const u = (url || "").trim();
+      if (!u) {
+        statusText.textContent = "Enter a model URL (e.g. .glb or .gltf).";
+        return;
+      }
+      if (modelRoot) {
+        modelRoot.destroy();
+        modelRoot = null;
+        modelAabb = null;
+        samples.length = 0;
+      }
+      viewTime = 0;
+      statusText.textContent = "Loading...";
+      app.assets.loadFromUrl(u, "container", function (err, asset) {
+        if (err) {
+          console.error(err);
+          statusText.textContent = "Load error (check URL/CORS): " + err;
+          return;
+        }
+
+        modelRoot = asset.resource.instantiateRenderEntity();
+        modelRoot.name = "modelRoot";
+        app.root.addChild(modelRoot);
+
+        refreshModelAabb();
+
+        // Center model at origin
+        if (modelAabb) {
+          modelRoot.setPosition(-modelCenter.x, -modelCenter.y, -modelCenter.z);
+          refreshModelAabb();
+        }
+
+        // Fit camera (target stays at 0,0,0; no zoom limit)
+        if (modelAabb) {
+          const he = modelAabb.halfExtents;
+          const radius = Math.max(he.x, he.y, he.z);
+          distance = targetDistance = Math.max(2, radius * 3.0);
+        }
+
+        buildVertexSamples();
+
+        statusText.textContent = "Model loaded.";
+        modelUrlInput.value = u;
+        console.log("Loaded model:", u);
+      });
+    }
+
+    modelUrlInput.value = MODEL_URL;
+    modelUrlInput.placeholder = "https://... .glb or .gltf";
+    loadModelBtn.addEventListener("click", function () { loadModel(modelUrlInput.value); });
+    modelUrlInput.addEventListener("keydown", function (e) { if (e.key === "Enter") loadModel(modelUrlInput.value); });
+
+    loadModel(MODEL_URL);
+
+    // ============================================================
+    // Timer + Loop
+    // ============================================================
+    function formatSeconds(sec) { return sec.toFixed(1) + "s"; }
+
+    updateCameraOrbit();
+
+    app.on("update", function (dt) {
+      // move orbit target with keys
+      const speed = moveSpeed * (keys["ShiftLeft"] || keys["ShiftRight"] ? shiftSpeed : 1) * dt;
+
+      const forward = camera.forward.clone(); forward.y = 0;
+      const right = camera.right.clone(); right.y = 0;
+      if (forward.lengthSq() > 1e-8) forward.normalize();
+      if (right.lengthSq() > 1e-8) right.normalize();
+
+      if (keys["KeyQ"]) target.add(forward.clone().mulScalar(speed));
+      if (keys["KeyE"]) target.add(forward.clone().mulScalar(-speed));
+      if (keys["KeyA"]) target.add(right.clone().mulScalar(-speed));
+      if (keys["KeyD"]) target.add(right.clone().mulScalar(speed));
+      if (keys["KeyW"]) target.y -= speed;
+      if (keys["KeyS"]) target.y += speed;
+
+      // Smooth zoom: lerp distance toward wheel target
+      distance += (targetDistance - distance) * Math.min(1, ZOOM_SMOOTH * dt);
+      updateCameraOrbit();
+
+      if (!modelRoot) {
+        timeText.textContent = "Viewed time: 0.0s";
+        visText.textContent = "Visibility: 0.0%";
+        countingText.textContent = "Counting: no";
+        return;
+      }
+
+      frameCount++;
+      if (frameCount % UPDATE_VIS_EVERY_N_FRAMES === 0) {
+        // AABB update (in case model animates; safe)
+        refreshModelAabb();
+
+        // Visibility from sampled vertex points
+        const res = computeVisibilityPercentFromSamples();
+        visibilityPercent = Math.max(0, Math.min(100, res.percent));
+      }
+
+      const shouldCount = (visibilityPercent > VISIBILITY_THRESHOLD) && cameraLooksAtModel();
+
+      // Client-confirmed cumulative timer (pause/resume)
+      if (shouldCount) viewTime += dt;
+
+      timeText.textContent = "Viewed time: " + formatSeconds(viewTime);
+      visText.textContent = "Visibility: " + visibilityPercent.toFixed(1) + "%";
+      countingText.textContent = "Counting: " + (shouldCount ? "yes" : "no");
+    });
+  </script>
+</body>
+</html>
